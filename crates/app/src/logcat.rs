@@ -136,7 +136,7 @@ fn package_selection_matches_exactly_and_clears() {
     assert!(row.matches_package(None));
 }
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Facet {
@@ -336,12 +336,38 @@ mod choice_tests {
     }
 }
 
+struct RowDrag {
+    anchor: usize,
+    end: usize,
+    base: BTreeSet<usize>,
+}
+
+// Each received line has its own allocation, shared by the log and visible queues.
+fn row_id(line: &Arc<str>) -> usize {
+    line.as_ptr() as usize
+}
+
+pub fn clipboard_text(lines: &[Arc<str>], messages: bool) -> String {
+    lines
+        .iter()
+        .map(|line| {
+            if messages {
+                Entry::parse(line).message
+            } else {
+                line.as_ref()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Row selection is independent of scrolling and the manual follow preference.
 pub struct LogFollow {
     enabled: bool,
     browsing: bool,
     unread: usize,
-    selected: Option<Arc<str>>,
+    selected: BTreeSet<usize>,
+    drag: Option<RowDrag>,
 }
 
 impl Default for LogFollow {
@@ -350,7 +376,8 @@ impl Default for LogFollow {
             enabled: true,
             browsing: false,
             unread: 0,
-            selected: None,
+            selected: BTreeSet::new(),
+            drag: None,
         }
     }
 }
@@ -389,22 +416,91 @@ impl LogFollow {
     }
 
     pub fn has_selection(&self) -> bool {
-        self.selected.is_some()
+        !self.selected.is_empty()
     }
 
     pub fn is_selected(&self, line: &Arc<str>) -> bool {
-        // Each received line has its own allocation, shared with its visible copy.
-        self.selected
-            .as_ref()
-            .is_some_and(|other| Arc::ptr_eq(other, line))
+        self.selected.contains(&row_id(line))
     }
 
-    pub fn toggle_row(&mut self, line: &Arc<str>) {
-        self.selected = (!self.is_selected(line)).then(|| line.clone());
+    pub fn begin_selection(&mut self, index: usize, line: &Arc<str>, additive: bool) {
+        let deselect = self.is_selected(line) && (additive || self.selected.len() == 1);
+        if !additive {
+            self.selected.clear();
+        }
+        self.drag = Some(RowDrag {
+            anchor: index,
+            end: index,
+            base: self.selected.clone(),
+        });
+        if deselect {
+            self.selected.remove(&row_id(line));
+        } else {
+            self.selected.insert(row_id(line));
+        }
+    }
+
+    pub fn extend_selection(&mut self, index: usize, rows: &VecDeque<Record>) -> bool {
+        let Some(drag) = &mut self.drag else {
+            return false;
+        };
+        if drag.end == index || index >= rows.len() {
+            return false;
+        }
+        drag.end = index;
+        self.selected.clone_from(&drag.base);
+        let range = drag.anchor.min(index)..=drag.anchor.max(index);
+        self.selected
+            .extend(rows.range(range).map(|row| row_id(&row.raw)));
+        true
+    }
+
+    pub fn end_drag(&mut self) {
+        self.drag = None;
+    }
+
+    pub fn context_row(&mut self, line: &Arc<str>) {
+        self.end_drag();
+        if !self.is_selected(line) {
+            self.selected.clear();
+            self.selected.insert(row_id(line));
+        }
+    }
+
+    pub fn selected_lines(&self, rows: &VecDeque<Record>) -> Vec<Arc<str>> {
+        rows.iter()
+            .filter(|r| self.is_selected(&r.raw))
+            .map(|r| r.raw.clone())
+            .collect()
+    }
+
+    pub fn refilter(&mut self, rows: &VecDeque<Record>) {
+        self.end_drag();
+        if self.has_selection() {
+            self.selected = rows
+                .iter()
+                .map(|r| row_id(&r.raw))
+                .filter(|id| self.selected.contains(id))
+                .collect();
+        }
+    }
+
+    pub fn remove_row(&mut self, line: &Arc<str>) {
+        self.selected.remove(&row_id(line));
+        if let Some(drag) = &mut self.drag {
+            drag.base.remove(&row_id(line));
+            if drag.anchor == 0 {
+                self.end_drag();
+            } else {
+                drag.anchor -= 1;
+                drag.end = drag.end.saturating_sub(1);
+            }
+        }
     }
 
     pub fn clear_selection(&mut self) {
-        self.selected = None;
+        self.end_drag();
+        self.selected.clear();
     }
 
     pub fn resume(&mut self) {
@@ -425,6 +521,78 @@ impl LogFollow {
 #[cfg(test)]
 mod follow_tests {
     use super::*;
+
+    fn rows() -> VecDeque<Record> {
+        [
+            "01-02 03:04:05.006  13  14 E app: lỗi: A",
+            "same",
+            "same",
+            "   at Main.run()",
+        ]
+        .into_iter()
+        .map(|raw| Record {
+            raw: raw.into(),
+            package: None,
+        })
+        .collect()
+    }
+
+    #[test]
+    fn multi_select_copies_in_display_order_and_preserves_messages() {
+        let rows = rows();
+        let mut f = LogFollow::default();
+        f.begin_selection(3, &rows[3].raw, false);
+        f.begin_selection(0, &rows[0].raw, true);
+        f.begin_selection(2, &rows[2].raw, true);
+        f.begin_selection(2, &rows[2].raw, true);
+        f.context_row(&rows[0].raw);
+        let selected = f.selected_lines(&rows);
+        assert_eq!(
+            clipboard_text(&selected, false),
+            format!("{}\n   at Main.run()", rows[0].raw)
+        );
+        assert_eq!(clipboard_text(&selected, true), "lỗi: A\n   at Main.run()");
+        f.context_row(&rows[1].raw);
+        assert_eq!(f.selected_lines(&rows).len(), 1);
+        assert!(!f.is_selected(&rows[2].raw));
+    }
+
+    #[test]
+    fn drag_expands_and_contracts_in_both_directions() {
+        let rows = rows();
+        let mut f = LogFollow::default();
+        f.begin_selection(2, &rows[2].raw, false);
+        assert!(f.extend_selection(0, &rows));
+        assert_eq!(f.selected_lines(&rows).len(), 3);
+        f.extend_selection(1, &rows);
+        assert_eq!(
+            clipboard_text(&f.selected_lines(&rows), false),
+            "same\nsame"
+        );
+        f.extend_selection(3, &rows);
+        assert!(!f.is_selected(&rows[1].raw));
+        assert!(f.is_selected(&rows[3].raw));
+        f.end_drag();
+        assert!(!f.extend_selection(0, &rows));
+        f.clear_selection();
+        assert!(!f.has_selection());
+    }
+
+    #[test]
+    fn filtered_and_evicted_rows_leave_the_selection() {
+        let mut rows = rows();
+        let mut f = LogFollow::default();
+        f.begin_selection(0, &rows[0].raw, false);
+        f.begin_selection(2, &rows[2].raw, true);
+        f.extend_selection(3, &rows);
+        assert_eq!(f.selected_lines(&rows).len(), 3);
+        f.remove_row(&rows.pop_front().unwrap().raw);
+        assert_eq!(f.selected_lines(&rows).len(), 2);
+        let hidden = rows.pop_back().unwrap();
+        f.refilter(&rows);
+        assert!(!f.is_selected(&hidden.raw));
+        assert!(f.is_selected(&rows[1].raw));
+    }
 
     #[test]
     fn counts_new_rows_until_jump_bottom_or_clear() {
@@ -465,14 +633,14 @@ mod follow_tests {
         let mut follow = LogFollow::default();
         let row: Arc<str> = "selected".into();
         follow.user_scrolled(120.);
-        follow.toggle_row(&row);
-        follow.toggle_row(&row);
+        follow.begin_selection(0, &row, false);
+        follow.begin_selection(0, &row, false);
         assert!(!follow.active());
-        follow.toggle_row(&row);
+        follow.begin_selection(0, &row, false);
         follow.user_scrolled(0.);
         assert!(follow.active());
         assert!(follow.is_selected(&row));
-        follow.toggle_row(&row);
+        follow.begin_selection(0, &row, false);
         assert!(follow.active());
     }
 
@@ -497,13 +665,13 @@ mod follow_tests {
         let mut follow = LogFollow::default();
         let first: Arc<str> = "duplicate".into();
         let second: Arc<str> = "duplicate".into();
-        follow.toggle_row(&first);
+        follow.begin_selection(0, &first, false);
         assert!(follow.active());
-        follow.toggle_row(&second);
+        follow.begin_selection(0, &second, false);
         assert!(follow.active());
         assert!(!follow.is_selected(&first));
         assert!(follow.is_selected(&second.clone()));
-        follow.toggle_row(&second);
+        follow.begin_selection(0, &second, false);
         assert!(follow.active());
     }
 
@@ -512,9 +680,9 @@ mod follow_tests {
         let mut follow = LogFollow::default();
         follow.toggle_auto();
         let row: Arc<str> = "two".into();
-        follow.toggle_row(&"one".into());
-        follow.toggle_row(&row);
-        follow.toggle_row(&row);
+        follow.begin_selection(0, &"one".into(), false);
+        follow.begin_selection(0, &row, false);
+        follow.begin_selection(0, &row, false);
         assert!(!follow.has_selection());
         assert!(!follow.active());
     }
@@ -525,7 +693,7 @@ mod follow_tests {
         follow.toggle_auto();
         follow.user_scrolled(540.);
         let row: Arc<str> = "one".into();
-        follow.toggle_row(&row);
+        follow.begin_selection(0, &row, false);
         assert!(follow.browsing());
         follow.resume();
         assert!(follow.active());

@@ -1,5 +1,6 @@
 use super::*;
 use gpui::prelude::FluentBuilder;
+use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::{Icon, IconName as I, input::Input};
 use std::ops::Range;
 
@@ -221,7 +222,7 @@ impl Desktop {
             "Tiếng Việt" => !self.settings.english,
             "Install APK" | "Pair" | "Start log" | "+ Shell" | "Screenshot" | "Upload"
             | "Confirm" => true,
-            _ => k == self.settings.source || k == self.settings.theme || k == self.filter,
+            _ => k == self.settings.theme || k == self.filter,
         };
         c.pill(active)
             .id(k)
@@ -329,8 +330,8 @@ impl Desktop {
                 (
                     self.tr("Choose ADB", "Chọn ADB"),
                     self.tr(
-                        "Select System or a local executable in Settings.",
-                        "Chọn System hoặc đường dẫn ADB trong Cài đặt.",
+                        "Select the platform-tools folder in Settings.",
+                        "Chọn thư mục platform-tools trong Cài đặt.",
                     ),
                     9,
                 )
@@ -405,7 +406,7 @@ impl Desktop {
             .child(
                 c.card()
                     .child(c.caption("Android Debug Bridge"))
-                    .child(format!("{}   ·   {}", self.settings.source, self.version))
+                    .child(self.version.clone())
                     .child(
                         c.caption(
                             self.settings
@@ -867,8 +868,8 @@ impl Desktop {
                     .child(grow())
                     .child(c.caption(if self.follow.has_selection() {
                         self.tr(
-                            "Click selected row or press Esc to deselect",
-                            "Nhấn lại dòng đã chọn hoặc Esc để bỏ chọn",
+                            "Right-click to copy · Esc to deselect",
+                            "Chuột phải để sao chép · Esc để bỏ chọn",
                         )
                     } else if self.follow.browsing() {
                         self.tr(
@@ -877,8 +878,8 @@ impl Desktop {
                         )
                     } else {
                         self.tr(
-                            "Click a row to select and copy",
-                            "Nhấn để chọn và sao chép dòng",
+                            "Cmd/Ctrl + click or drag to select rows",
+                            "Cmd/Ctrl + nhấp hoặc kéo để chọn nhiều dòng",
                         )
                     })),
             )
@@ -948,6 +949,14 @@ impl Desktop {
                             }),
                         ))
                     })
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|s, _, _, _| s.follow.end_drag()),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|s, _, _, _| s.follow.end_drag()),
+                    )
                     .child(
                         list(
                             self.log_scroll.clone(),
@@ -959,7 +968,8 @@ impl Desktop {
                                 let package = record.package.as_deref().unwrap_or("—");
                                 let text = record.raw.clone();
                                 let tip = SharedString::from(format!("{package} · {text}"));
-                                log_row(
+                                let desktop = cx.weak_entity();
+                                let row = log_row(
                                     font,
                                     [e.time, e.pid, e.tid, e.level, package, e.tag, e.message],
                                     Some(i),
@@ -975,17 +985,65 @@ impl Desktop {
                                 .tooltip(move |w, cx| {
                                     gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
                                 })
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    w.focus(&s.focus);
-                                    s.follow.toggle_row(&text);
-                                    if s.follow.has_selection() {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            text.to_string(),
-                                        ));
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                                        w.focus(&s.focus);
+                                        if let Some(row) = s.visible.get(i) {
+                                            s.follow.begin_selection(
+                                                i,
+                                                &row.raw,
+                                                e.modifiers.platform || e.modifiers.control,
+                                            );
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
+                                    if e.pressed_button == Some(MouseButton::Left)
+                                        && s.follow.extend_selection(i, &s.visible)
+                                    {
+                                        cx.notify();
                                     }
-                                    cx.notify();
                                 }))
-                                .into_any_element()
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |s, _, w, cx| {
+                                        w.focus(&s.focus);
+                                        s.follow.context_row(&text);
+                                        cx.notify();
+                                    }),
+                                );
+                                div()
+                                    .id(("log-menu", i))
+                                    .child(row.context_menu(move |menu, _, cx| {
+                                        let Some(entity) = desktop.upgrade() else {
+                                            return menu;
+                                        };
+                                        let s = entity.read(cx);
+                                        let lines =
+                                            std::rc::Rc::new(s.follow.selected_lines(&s.visible));
+                                        let mut menu = menu;
+                                        for (label, messages) in [
+                                            (s.tr("Copy", "Sao chép"), false),
+                                            (s.tr("Copy message", "Sao chép nội dung"), true),
+                                        ] {
+                                            let lines = lines.clone();
+                                            menu = menu.item(PopupMenuItem::new(label).on_click(
+                                                move |_, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            logcat::clipboard_text(
+                                                                &lines, messages,
+                                                            ),
+                                                        ),
+                                                    );
+                                                },
+                                            ));
+                                        }
+                                        menu
+                                    }))
+                                    .into_any_element()
                             }),
                         )
                         .flex_1()
@@ -1181,12 +1239,11 @@ impl Desktop {
             _ => c
                 .card()
                 .child(c.caption("Android Debug Bridge"))
-                .child(self.buttons(&["Bundled", "System", "Custom"], cx))
+                .child(c.caption("platform-tools"))
                 .child(
-                    self.settings
-                        .binary()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|e| e.to_string()),
+                    row()
+                        .child(self.button("Choose folder", cx))
+                        .child(self.settings.platform_tools.display().to_string()),
                 )
                 .child(c.caption(self.version.clone()))
                 .child(c.caption(self.tr("Appearance", "Giao diện")))
@@ -1362,7 +1419,7 @@ impl Render for Desktop {
                     .px_4()
                     .border_t_1()
                     .border_color(c.line)
-                    .child(c.caption(format!("ADB   /   {}", self.settings.source)))
+                    .child(c.caption("ADB"))
                     .child(
                         grow()
                             .truncate()
@@ -1477,9 +1534,7 @@ fn vi_action(k: &'static str) -> &'static str {
         "Back" => "Quay lại",
         "Recent" => "Gần đây",
         "Reboot" => "Khởi động lại",
-        "Bundled" => "Đi kèm",
-        "Custom" => "Tùy chọn",
-        "System" => "Hệ thống",
+        "Choose folder" => "Chọn thư mục",
         "Output" => "Chọn thư mục",
         "Dark" => "Tối",
         "Light" => "Sáng",

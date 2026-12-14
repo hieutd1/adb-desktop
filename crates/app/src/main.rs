@@ -113,10 +113,7 @@ struct Desktop {
 }
 impl Desktop {
     fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut settings = Settings::load();
-        if cfg!(debug_assertions) && settings.source == "Bundled" && settings.binary().is_err() {
-            settings.source = "System".into()
-        }
+        let settings = Settings::load();
         let fields = FIELDS
             .iter()
             .enumerate()
@@ -511,11 +508,7 @@ impl Desktop {
         let old_top = self.visible.get(anchor.item_ix).map(|r| r.raw.clone());
         self.visible = self.logs.iter().filter(|l| test(l)).cloned().collect();
         self.log_scroll.reset(self.visible.len());
-        if self.follow.has_selection()
-            && !self.visible.iter().any(|r| self.follow.is_selected(&r.raw))
-        {
-            self.follow.clear_selection();
-        }
+        self.follow.refilter(&self.visible);
         if self.follow.active() {
             self.scroll_to_latest();
         } else if let Some(top) = old_top.and_then(|line| {
@@ -555,7 +548,16 @@ impl Desktop {
         let mut dirty = false;
         if self.last_scan.elapsed().as_secs() >= 2 {
             self.last_scan = Instant::now();
-            self.start("ADB", Job::Scan);
+            if let Err(e) = self.settings.binary() {
+                if !self.version.is_empty() || !self.devices.is_empty() {
+                    self.version.clear();
+                    self.devices.clear();
+                    self.switch(String::new());
+                    self.status = e.to_string();
+                }
+            } else {
+                self.start("ADB", Job::Scan);
+            }
             dirty = true
         }
         if self.page == 0 && self.online() && self.last_info.elapsed().as_secs() >= 5 {
@@ -598,9 +600,7 @@ impl Desktop {
                     let old = self.logs.pop_front().unwrap();
                     self.log_choices.update(&old, false);
                     if test(&old) {
-                        if self.follow.is_selected(&old.raw) {
-                            self.follow.clear_selection();
-                        }
+                        self.follow.remove_row(&old.raw);
                         self.visible.pop_front();
                         removed += 1;
                     }

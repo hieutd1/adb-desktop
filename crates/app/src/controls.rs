@@ -89,6 +89,34 @@ impl Desktop {
             self.status = e.to_string()
         }
     }
+    fn set_platform_tools(&mut self, folder: PathBuf) {
+        if self
+            .tasks
+            .values()
+            .any(|t| !matches!(t.job, Job::Scan | Job::Info))
+            || !self.tabs.is_empty()
+        {
+            self.status = "Finish tasks and close terminals first".into();
+            return;
+        }
+        let mut s = self.settings.clone();
+        s.platform_tools = folder;
+        if let Err(e) = s.binary() {
+            self.status = e.to_string();
+            return;
+        }
+        for t in self.tasks.values() {
+            t.stop.cancel()
+        }
+        self.devices.clear();
+        self.switch(String::new());
+        self.settings = s;
+        self.save();
+        self.status = "Checking ADB…".into();
+        self.version.clear();
+        self.start("Version", Job::Run(vec!["version".into()]))
+    }
+
     pub fn action(&mut self, k: &str, w: &mut Window, cx: &mut Context<Self>) {
         let v = |i| self.value(i, cx);
         let name = v(4);
@@ -395,44 +423,36 @@ impl Desktop {
                     },
                 ]
             }
-            "Bundled" | "Custom" | "System" => {
-                if self
-                    .tasks
-                    .values()
-                    .any(|t| !matches!(t.job, Job::Scan | Job::Info))
-                    || !self.tabs.is_empty()
-                {
-                    self.status = "Finish tasks and close terminals first".into();
-                    return;
-                }
-                let mut s = self.settings.clone();
-                if k == "Custom" {
-                    let Some(p) = FileDialog::new().pick_file() else {
-                        return;
-                    };
-                    s.custom = p
-                }
-                s.source = k.into();
-                if let Err(e) = s.binary() {
-                    self.status = e.to_string();
-                    return;
-                }
-                for t in self.tasks.values() {
-                    t.stop.cancel()
-                }
-                self.devices.clear();
-                self.switch(String::new());
-                self.settings = s;
-                self.save();
-                self.status = "Checking ADB…".into();
-                self.version.clear();
-                self.start("Version", Job::Run(vec!["version".into()]))
-            }
-            "Output" => {
-                if let Some(p) = FileDialog::new().pick_folder() {
-                    self.settings.output = p;
-                    self.save()
-                }
+            "Choose folder" | "Output" => {
+                let platform_tools = k == "Choose folder";
+                // A blocking modal dialog can re-enter GPUI while this action borrows the app.
+                let selection = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: None,
+                });
+                cx.spawn(async move |weak, cx| {
+                    let result = selection.await;
+                    let _ = weak.update(cx, |desktop, cx| {
+                        match result {
+                            Ok(Ok(Some(mut paths))) => {
+                                let Some(folder) = paths.pop() else { return };
+                                if platform_tools {
+                                    desktop.set_platform_tools(folder);
+                                } else {
+                                    desktop.settings.output = folder;
+                                    desktop.save();
+                                }
+                            }
+                            Ok(Ok(None)) => return,
+                            Ok(Err(e)) => desktop.status = e.to_string(),
+                            Err(e) => desktop.status = e.to_string(),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             "Dark" | "Light" | "Auto" => {
                 match k {

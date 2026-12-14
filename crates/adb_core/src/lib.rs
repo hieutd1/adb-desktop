@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use directories::{BaseDirs, ProjectDirs};
 use serde::{Deserialize, Serialize};
 use std::{
-    env, fs,
+    fs,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -16,8 +16,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub source: String,
-    pub custom: PathBuf,
+    pub platform_tools: PathBuf,
     pub output: PathBuf,
     pub theme: String,
     pub english: bool,
@@ -28,8 +27,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            source: "Bundled".into(),
-            custom: PathBuf::new(),
+            platform_tools: PathBuf::new(),
             output: PathBuf::new(),
             theme: String::new(),
             english: true,
@@ -54,9 +52,6 @@ impl Settings {
         if s.output.as_os_str().is_empty() {
             s.output = BaseDirs::new().unwrap().home_dir().join("Downloads")
         }
-        if s.source.is_empty() {
-            s.source = "Bundled".into()
-        }
         s.font = s.font.clamp(13, 24);
         if s.limit == 0 {
             s.limit = 50000
@@ -71,41 +66,21 @@ impl Settings {
     }
     pub fn binary(&self) -> Result<PathBuf> {
         let name = if cfg!(windows) { "adb.exe" } else { "adb" };
-        let dir = env::current_exe()?.parent().unwrap().to_owned();
-        let p = match self.source.as_str() {
-            "Custom" => self.custom.clone(),
-            "System" => {
-                let home = BaseDirs::new().unwrap().home_dir().to_owned();
-                let mut paths = vec![];
-                for key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
-                    if let Some(root) = env::var_os(key) {
-                        paths.push(PathBuf::from(root).join("platform-tools"))
-                    }
-                }
-                paths.extend(
-                    env::split_paths(&env::var_os("PATH").unwrap_or_default())
-                        .filter(|p| p.is_absolute()),
-                );
-                for path in [
-                    "Library/Android/sdk",
-                    "Android/Sdk",
-                    "AppData/Local/Android/Sdk",
-                ] {
-                    paths.push(home.join(path).join("platform-tools"))
-                }
-                paths
-                    .into_iter()
-                    .map(|p| p.join(name))
-                    .find(|p| p.is_file())
-                    .context("ADB not found in SDK or PATH")?
-            }
-            _ => dir.join("platform-tools").join(name),
-        };
         ensure!(
-            p.is_absolute() && p.is_file(),
-            "Missing {} · Settings → System / Custom",
-            p.display()
+            self.platform_tools.is_absolute(),
+            "Select the platform-tools folder in Settings"
         );
+        let p = self.platform_tools.join(name);
+        ensure!(p.is_file(), "Missing {}", p.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(
+                p.metadata()?.permissions().mode() & 0o111 != 0,
+                "Cannot execute {}",
+                p.display()
+            );
+        }
         Ok(p)
     }
 }
@@ -426,6 +401,28 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn adb_requires_selected_folder() {
+        let mut settings = Settings::default();
+        assert!(settings.binary().is_err());
+        let dir = std::env::temp_dir().join(format!("adb settings {}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        settings.platform_tools = dir.clone();
+        assert!(settings.binary().is_err());
+        let adb = dir.join(if cfg!(windows) { "adb.exe" } else { "adb" });
+        fs::File::create(&adb).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(settings.binary().is_err());
+            fs::set_permissions(&adb, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let json = serde_json::to_vec(&settings).unwrap();
+        let saved: Settings = serde_json::from_slice(&json).unwrap();
+        assert_eq!(saved.binary().unwrap(), adb);
+        fs::remove_file(adb).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
     #[test]
     fn serial_is_explicit() {
         let c = Adb {
