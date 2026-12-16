@@ -1,7 +1,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod controls;
+mod install_popup;
 mod jobs;
 mod logcat;
+mod signing;
 mod terminal;
 mod view;
 use adb_core::*;
@@ -10,6 +12,7 @@ use gpui_component::{
     Root, Theme, ThemeMode,
     input::{InputEvent, InputState},
 };
+use install_popup::*;
 use jobs::*;
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
@@ -19,7 +22,8 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-const PAGES: [&str; 10] = [
+const INSTALL_LOG: usize = 10;
+const PAGES: [&str; 11] = [
     "Dashboard",
     "Devices",
     "Applications",
@@ -30,8 +34,9 @@ const PAGES: [&str; 10] = [
     "Power",
     "Tasks",
     "Settings",
+    "Install logs",
 ];
-const VI: [&str; 10] = [
+const VI: [&str; 11] = [
     "Tổng quan",
     "Thiết bị",
     "Ứng dụng",
@@ -42,6 +47,7 @@ const VI: [&str; 10] = [
     "Nguồn",
     "Tác vụ",
     "Cài đặt",
+    "Log cài đặt",
 ];
 const FIELDS: [&str; 12] = [
     "IP:port",
@@ -65,12 +71,20 @@ struct Task {
     start: Instant,
     progress: String,
 }
+struct ButtonHover {
+    key: &'static str,
+    position: Point<Pixels>,
+    since: Instant,
+    visible: bool,
+}
 struct Desktop {
+    hover: Option<ButtonHover>,
     settings: Settings,
     devices: Vec<Device>,
     serial: String,
     version: String,
     page: usize,
+    signing: signing::SigningForm,
     fields: Vec<Entity<InputState>>,
     info: String,
     rows: Vec<Row>,
@@ -87,8 +101,13 @@ struct Desktop {
     last_scan: Instant,
     last_info: Instant,
     status: String,
+    error_popup: Option<String>,
     history: VecDeque<String>,
+    installs: InstallLog,
+    selected_install: Option<u64>,
+    install_log_error: Option<String>,
     confirm: Option<(String, Vec<Job>)>,
+    install_popup: Option<InstallPopup>,
     detail: String,
     log_choices: logcat::Choices,
     tag_filter: BTreeSet<String>,
@@ -107,13 +126,16 @@ struct Desktop {
     term_scroll: UniformListScrollHandle,
     picture: Option<PathBuf>,
     palette: bool,
-    replace: bool,
     conflict: usize,
     reverse: bool,
 }
 impl Desktop {
     fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
+        let (installs, install_log_error) = match InstallLog::load() {
+            Ok(log) => (log, None),
+            Err(e) => (InstallLog::default(), Some(e.to_string())),
+        };
         let fields = FIELDS
             .iter()
             .enumerate()
@@ -181,6 +203,8 @@ impl Desktop {
         .detach();
         let past = Instant::now() - Duration::from_secs(20);
         Self {
+            signing: signing::SigningForm::new(w, cx),
+            hover: None,
             settings,
             fields,
             tx,
@@ -201,10 +225,15 @@ impl Desktop {
             forward: vec![],
             tasks: Default::default(),
             lanes: Default::default(),
-            counter: 0,
+            counter: installs.entries.front().map_or(0, |entry| entry.id),
+            installs,
+            selected_install: None,
+            install_log_error,
             status: "Ready".into(),
+            error_popup: None,
             history: Default::default(),
             confirm: None,
+            install_popup: None,
             detail: String::new(),
             log_choices: Default::default(),
             tag_filter: Default::default(),
@@ -222,7 +251,6 @@ impl Desktop {
             term_scroll: UniformListScrollHandle::new(),
             picture: None,
             palette: false,
-            replace: false,
             conflict: 0,
             reverse: false,
         }
@@ -258,6 +286,11 @@ impl Desktop {
         self.forward.clear();
 
         self.confirm = None;
+        // Never submit a pending selection to a newly connected device.
+        if matches!(self.install_popup, Some(InstallPopup::Options(_))) {
+            self.install_popup = None;
+            self.hover = None;
+        }
         self.detail.clear();
         self.refresh()
     }
@@ -279,7 +312,11 @@ impl Desktop {
     }
     fn nav(&mut self, page: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.open_filter = None;
+        self.hover = None;
         self.page = page;
+        if page == INSTALL_LOG {
+            self.selected_install = None;
+        }
         self.palette = false;
         self.detail.clear();
         self.filter.clear();
@@ -308,17 +345,21 @@ impl Desktop {
         }
     }
     fn start(&mut self, label: &str, job: Job) {
+        self.enqueue(label, job);
+    }
+
+    fn enqueue(&mut self, label: &str, job: Job) -> Option<u64> {
         let host = matches!(job, Job::Scan | Job::Pair(..) | Job::Copy(_))
             || matches!(&job,Job::Run(args) if matches!(args[0].as_str(),"connect"|"disconnect"|"start-server"|"kill-server"|"version"));
         if !host && !self.online() {
             self.status = "Select a connected device".into();
-            return;
+            return None;
         }
         let bin = match self.settings.binary() {
             Ok(b) => b,
             Err(e) => {
                 self.status = e.to_string();
-                return;
+                return None;
             }
         };
         let serial = if host {
@@ -331,7 +372,7 @@ impl Desktop {
                 t.serial == serial && std::mem::discriminant(&job) == std::mem::discriminant(&t.job)
             })
         {
-            return;
+            return None;
         }
         if matches!(job, Job::Files(_) | Job::Packages) {
             for t in self.tasks.values() {
@@ -342,16 +383,33 @@ impl Desktop {
         }
         self.counter += 1;
         let id = self.counter;
+        if let Job::Install(path, ..) = &job {
+            self.installs.begin(id, &serial, path);
+            self.status = format!(
+                "{} · {}",
+                self.tr("Installing", "Đang cài"),
+                path.file_name().unwrap_or_default().to_string_lossy()
+            );
+        }
         let stop = CancellationToken::new();
         let lanes = self.lanes.entry(serial.clone()).or_default().clone();
         let saved = match &job {
             Job::Pair(addr, _) => Job::Pair(addr.clone(), String::new()),
+            Job::Install(path, options, tools, _) => {
+                Job::Install(path.clone(), *options, tools.clone(), None)
+            }
             _ => job.clone(),
         };
         self.tasks.insert(
             id,
             Task {
-                label: label.to_owned(),
+                label: match &job {
+                    Job::Install(p, ..) => format!(
+                        "Install · {}",
+                        p.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    _ => label.to_owned(),
+                },
                 serial: serial.clone(),
                 job: saved,
                 stop: stop.clone(),
@@ -371,11 +429,35 @@ impl Desktop {
             }
             .execute(),
         );
+        Some(id)
     }
+    fn save_installs(&mut self) {
+        self.install_log_error = self.installs.save().err().map(|e| e.to_string());
+    }
+
     fn done(&mut self, id: u64, result: anyhow::Result<Output>) {
         let Some(t) = self.tasks.remove(&id) else {
             return;
         };
+        if matches!(t.job, Job::Install(..)) {
+            let (state, text) = match &result {
+                Ok(Output::Message(output)) => (InstallState::Success, output.clone()),
+                _ if t.stop.is_cancelled() => (
+                    InstallState::Cancelled,
+                    self.tr("Cancelled", "Đã hủy").to_owned(),
+                ),
+                Err(e) => (InstallState::Failed, format!("{e:#}")),
+                _ => (InstallState::Success, String::new()),
+            };
+            if let Some(InstallPopup::Progress(batch)) = &mut self.install_popup {
+                batch.finish(id, state, &text);
+            }
+            self.installs.finish(id, state, t.start.elapsed(), &text);
+            self.save_installs();
+            if state == InstallState::Cancelled {
+                self.status = format!("{} · {} · {}", t.serial, t.label, text);
+            }
+        }
         if t.stop.is_cancelled() && !matches!(t.job, Job::Record(..)) {
             return;
         }
@@ -546,6 +628,13 @@ impl Desktop {
     }
     fn tick(&mut self, cx: &mut Context<Self>) {
         let mut dirty = false;
+        if let Some(hover) = &mut self.hover
+            && !hover.visible
+            && hover.since.elapsed() >= Duration::from_secs(1)
+        {
+            hover.visible = true;
+            dirty = true;
+        }
         if self.last_scan.elapsed().as_secs() >= 2 {
             self.last_scan = Instant::now();
             if let Err(e) = self.settings.binary() {
@@ -572,6 +661,9 @@ impl Desktop {
                 Event::Notice(text) => self.status = text,
                 Event::Progress(id, p) => {
                     if let Some(t) = self.tasks.get_mut(&id) {
+                        if matches!(t.job, Job::Install(..)) && t.progress != p {
+                            self.installs.append(id, &p);
+                        }
                         t.progress = p
                     }
                 }
@@ -632,6 +724,7 @@ impl Desktop {
     }
 }
 fn main() {
+    cleanup_signing_files();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _guard = runtime.enter();
     Application::new()

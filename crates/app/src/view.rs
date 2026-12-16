@@ -192,11 +192,76 @@ fn nav_icon(i: usize) -> I {
         I::CircleX,
         I::CircleCheck,
         I::Settings,
+        I::BookOpen,
     ][i]
         .clone()
 }
+// Read and change the pending jobs directly. Cancelling drops their selections.
+#[derive(Clone, Copy)]
+struct BundleOption {
+    label: &'static str,
+    aab_only: bool,
+    field: fn(&mut InstallOptions) -> &mut bool,
+}
+
+const BUNDLE_OPTIONS: [BundleOption; 5] = [
+    BundleOption {
+        label: "Local testing",
+        aab_only: true,
+        field: |o| &mut o.local_testing,
+    },
+    BundleOption {
+        label: "Allow downgrade",
+        aab_only: false,
+        field: |o| &mut o.allow_downgrade,
+    },
+    BundleOption {
+        label: "Allow test-only",
+        aab_only: false,
+        field: |o| &mut o.allow_test_only,
+    },
+    BundleOption {
+        label: "Grant runtime permissions",
+        aab_only: false,
+        field: |o| &mut o.grant_runtime_permissions,
+    },
+    BundleOption {
+        label: "Install all modules",
+        aab_only: false,
+        field: |o| &mut o.all_modules,
+    },
+];
+
+impl BundleOption {
+    fn applies(self, path: &std::path::Path) -> bool {
+        path.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("aab") || (!self.aab_only && ext.eq_ignore_ascii_case("apks"))
+        })
+    }
+
+    fn checked(self, jobs: &[Job]) -> Option<bool> {
+        jobs.iter().find_map(|job| match job {
+            Job::Install(path, options, ..) if self.applies(path) => {
+                let mut copy = *options;
+                Some(*(self.field)(&mut copy))
+            }
+            _ => None,
+        })
+    }
+
+    fn set(self, jobs: &mut [Job], enabled: bool) {
+        for job in jobs {
+            if let Job::Install(path, options, ..) = job
+                && self.applies(path)
+            {
+                *(self.field)(options) = enabled;
+            }
+        }
+    }
+}
+
 impl Desktop {
-    fn tr(&self, en: &'static str, vi: &'static str) -> &'static str {
+    pub(super) fn tr(&self, en: &'static str, vi: &'static str) -> &'static str {
         if self.settings.english { en } else { vi }
     }
     fn title(&self, i: usize) -> &'static str {
@@ -204,6 +269,355 @@ impl Desktop {
     }
     fn field(&self, i: usize, width: f32) -> Div {
         div().w(px(width)).child(Input::new(&self.fields[i]))
+    }
+    fn bundle_settings(&self, cx: &Context<Self>) -> Div {
+        let c = Colors::get(cx);
+        let link = |label: &'static str, url: &'static str| {
+            c.caption(label)
+                .id(url)
+                .text_color(c.accent)
+                .underline()
+                .cursor_pointer()
+                .on_click(move |_, _, cx| cx.open_url(url))
+        };
+        let mut panel = div().flex().flex_col().gap_2()
+            .child("AAB / APKS")
+            .child(c.caption(self.tr(
+                "1. Choose the JDK home folder containing bin/java (Contents/Home on macOS). Leave it empty to use Java from PATH.",
+                "1. Chọn thư mục gốc JDK chứa bin/java (Contents/Home trên macOS). Để trống để dùng Java trong PATH.")))
+            .child(c.caption(self.tr(
+                "2. Download bundletool-all-*.jar and select it below. Leave the keystore empty for debug signing.",
+                "2. Tải bundletool-all-*.jar và chọn tệp ở mục Bundletool JAR. Để trống keystore để ký bằng khóa debug.")))
+            .child(c.caption(self.tr(
+                "3. Connect your device, then open Applications → Install and select the AAB or APKS file.",
+                "3. Kết nối thiết bị, mở Ứng dụng → Cài đặt rồi chọn tệp AAB hoặc APKS.")))
+            .child(bar().gap_4()
+                .child(link(self.tr("Google’s AAB installation guide ↗", "Hướng dẫn cài AAB của Google ↗"), "https://developer.android.com/tools/bundletool"))
+                .child(link(self.tr("Download bundletool on GitHub ↗", "Tải bundletool trên GitHub ↗"), "https://github.com/google/bundletool/releases")));
+        type PathField = fn(&mut BundleTools) -> &mut PathBuf;
+        let fields: [(&str, &PathBuf, PathField); 3] = [
+            ("JAVA_HOME", &self.settings.bundle.java_home, |t| {
+                &mut t.java_home
+            }),
+            ("Bundletool JAR", &self.settings.bundle.jar, |t| &mut t.jar),
+            ("Keystore", &self.settings.bundle.keystore, |t| {
+                &mut t.keystore
+            }),
+        ];
+        for (i, (name, path, field)) in fields.into_iter().enumerate() {
+            let directory = name == "JAVA_HOME";
+            panel = panel.child(
+                row()
+                    .child(
+                        c.pill(false)
+                            .id(("tool", i))
+                            .child(name)
+                            .on_click(cx.listener(move |_, _, w, cx| {
+                                let selection = cx.prompt_for_paths(PathPromptOptions {
+                                    files: !directory,
+                                    directories: directory,
+                                    multiple: false,
+                                    prompt: None,
+                                });
+                                cx.spawn_in(w, async move |weak, cx| {
+                                    let result = selection.await;
+                                    let _ = weak.update_in(cx, |desktop, w, cx| {
+                                        match result {
+                                            Ok(Ok(Some(mut files))) => {
+                                                if let Some(path) = files.pop() {
+                                                    if directory
+                                                        && let Err(error) =
+                                                            BundleTools::java_launcher(&path)
+                                                    {
+                                                        desktop.status = error.to_string();
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                    *field(&mut desktop.settings.bundle) = path;
+                                                    desktop.signing =
+                                                        signing::SigningForm::new(w, cx);
+                                                    desktop.save();
+                                                }
+                                            }
+                                            Ok(Ok(None)) => return,
+                                            Ok(Err(e)) => desktop.status = e.to_string(),
+                                            Err(e) => desktop.status = e.to_string(),
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            })),
+                    )
+                    .child(grow().child(c.caption(path.display().to_string())))
+                    .when(!path.as_os_str().is_empty(), |r| {
+                        r.child(
+                            c.pill(false)
+                                .id(("reset-tool", i))
+                                .child(self.tr("Clear", "Bỏ chọn"))
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    field(&mut s.settings.bundle).clear();
+                                    s.signing = signing::SigningForm::new(w, cx);
+                                    s.save();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+        }
+        if self.settings.bundle.keystore.as_os_str().is_empty() {
+            return panel;
+        }
+        let form = &self.signing;
+        panel = panel.child(c.caption(self.tr(
+            "Passwords stay in this session. Enter the store password, select a signing alias, then enter its password.",
+            "Mật khẩu chỉ dùng trong phiên này. Nhập mật khẩu kho khóa, chọn alias rồi nhập mật khẩu khóa.")))
+            .child(bar()
+                .child(div().w(px(155.)).child(self.tr("Store Password","Mật khẩu kho khóa")))
+                .child(div().w(px(250.)).child(Input::new(&form.store).mask_toggle()))
+                .child(c.pill(false).id("read-aliases").child(self.tr("Load aliases","Đọc alias"))
+                    .on_click(cx.listener(|s,_,_,cx| {s.lookup_aliases(true,cx);cx.notify();})))
+                .child(c.pill(false).id("clear-signing").child(self.tr("Clear passwords","Xóa mật khẩu"))
+                    .on_click(cx.listener(|s,_,w,cx| {s.signing = signing::SigningForm::new(w,cx);cx.notify();}))));
+        if form.loading {
+            return panel.child(c.caption(self.tr("Reading keystore…", "Đang đọc kho khóa…")));
+        }
+        if let Some(error) = &form.error {
+            return panel.child(c.caption(error.clone()).text_color(c.red));
+        }
+        if !form.aliases.is_empty() {
+            panel =
+                panel.child(
+                    bar()
+                        .child(
+                            div()
+                                .w(px(155.))
+                                .child(self.tr("Key Alias", "Bí danh khóa")),
+                        )
+                        .children(form.aliases.iter().enumerate().map(|(i, name)| {
+                            let active = form
+                                .selected
+                                .as_ref()
+                                .is_some_and(|(alias, _)| alias == name);
+                            let name = name.clone();
+                            c.pill(active)
+                                .id(("sign-alias", i))
+                                .child(name.clone())
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.signing.select(name.clone(), w, cx)
+                                }))
+                        })),
+                );
+        }
+        if let Some((_, field)) = &form.selected {
+            panel = panel.child(
+                bar()
+                    .child(
+                        div()
+                            .w(px(155.))
+                            .child(self.tr("Key Password", "Mật khẩu khóa")),
+                    )
+                    .child(div().w(px(250.)).child(Input::new(field).mask_toggle()))
+                    .child(c.caption(self.tr(
+                        "Required, even if identical to Store Password.",
+                        "Bắt buộc, kể cả khi trùng mật khẩu kho khóa.",
+                    ))),
+            );
+        }
+        panel
+    }
+    fn bundle_options(&self, jobs: &[Job], cx: &Context<Self>) -> Option<Div> {
+        let c = Colors::get(cx);
+        let mut options = bar();
+        let mut visible = false;
+        for option in BUNDLE_OPTIONS {
+            let Some(checked) = option.checked(jobs) else {
+                continue;
+            };
+            visible = true;
+            let label = option.label;
+            let button = c
+                .pill(checked)
+                .id(label)
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(if checked { "☑" } else { "☐" })
+                .child(self.tr(label, vi_action(label)))
+                .when(option.aab_only, |d| d.child(c.caption("(AAB)")))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if let Some(InstallPopup::Options(jobs)) = &mut s.install_popup {
+                        option.set(jobs, !checked);
+                        cx.notify();
+                    }
+                }));
+            options = options.child(self.app_tooltip(label, button, cx));
+        }
+        visible.then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(c.caption(self.tr(
+                    "Bundletool options · AAB / APKS",
+                    "Tùy chọn bundletool · AAB / APKS",
+                )))
+                .child(options)
+        })
+    }
+
+    fn app_tooltip(
+        &self,
+        key: &'static str,
+        button: Stateful<Div>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        if self.page != 2 {
+            return button;
+        }
+        let (en, vi) = match key {
+            "device-picker" => ("Choose a connected device.", "Chọn thiết bị đang kết nối."),
+            "Refresh" => (
+                "Reload packages and clear the selection.",
+                "Tải lại danh sách ứng dụng và bỏ chọn tất cả.",
+            ),
+            "All" => ("Show all installed apps.", "Hiện tất cả ứng dụng đã cài."),
+            "System apps" => ("Show only system apps.", "Chỉ hiện ứng dụng hệ thống."),
+            "User" => (
+                "Show only user-installed apps.",
+                "Chỉ hiện ứng dụng do người dùng cài.",
+            ),
+            "Disabled" => ("Show only disabled apps.", "Chỉ hiện ứng dụng đã bị tắt."),
+            "Install" => (
+                "Choose one or more APK, XAPK, AAB or APKS files to install.",
+                "Chọn một hoặc nhiều tệp APK, XAPK, AAB hoặc APKS để cài đặt.",
+            ),
+            "Local testing" => (
+                "AAB only. Build a set for testing on-demand features and asset packs without Google Play. Existing APKS keep their build settings.",
+                "Chỉ áp dụng cho AAB. Tạo bộ APK để thử tải mô-đun và tài nguyên theo yêu cầu mà không cần Google Play. Tệp APKS có sẵn giữ cấu hình lúc tạo.",
+            ),
+            "Allow downgrade" => (
+                "Allow installation of an older version. Android may restrict downgrades to debuggable apps. Older versions may not read newer data.",
+                "Cho phép cài phiên bản cũ hơn. Android có thể chỉ cho phép với bản gỡ lỗi. Bản cũ có thể không đọc được dữ liệu mới.",
+            ),
+            "Allow test-only" => (
+                "Allow installation of apps marked android:testOnly, such as test builds from Android Studio.",
+                "Cho phép cài ứng dụng có cờ android:testOnly, chẳng hạn bản thử nghiệm từ Android Studio.",
+            ),
+            "Grant runtime permissions" => (
+                "Automatically grant eligible runtime permissions requested by the app at installation, such as camera or location. Use only for trusted apps.",
+                "Tự cấp các quyền lúc chạy mà ứng dụng yêu cầu và Android cho phép, như camera hoặc vị trí. Chỉ bật với ứng dụng đáng tin cậy.",
+            ),
+            "Install all modules" => (
+                "Install all compatible feature modules, including on-demand features, up front. This may require more storage.",
+                "Cài ngay mọi mô-đun tính năng tương thích, kể cả mô-đun thường tải theo yêu cầu. Có thể cần thêm dung lượng.",
+            ),
+            "Details" => (
+                "View package details, including version and permissions.",
+                "Xem thông tin gói, phiên bản và quyền ứng dụng.",
+            ),
+            "Extract APK" => (
+                "Save APK files to the output folder on this computer.",
+                "Lưu các tệp APK vào thư mục đầu ra trên máy tính.",
+            ),
+            "Stop app" => (
+                "Force the selected apps to stop.",
+                "Buộc dừng các ứng dụng đã chọn.",
+            ),
+            "Enable" => (
+                "Enable the selected apps for the current Android user.",
+                "Bật lại ứng dụng cho người dùng Android hiện tại.",
+            ),
+            "Disable" => (
+                "Disable apps without deleting their data.",
+                "Tắt ứng dụng và giữ lại dữ liệu.",
+            ),
+            "Clear data" => (
+                "Erase all local app data for the current Android user.",
+                "Xóa toàn bộ dữ liệu cục bộ của ứng dụng cho người dùng Android hiện tại.",
+            ),
+            "Remove for user" => (
+                "Uninstall only for the current Android user.",
+                "Chỉ gỡ ứng dụng cho người dùng Android hiện tại.",
+            ),
+            "Uninstall all" => (
+                "Uninstall the selected apps for all Android users.",
+                "Gỡ các ứng dụng đã chọn cho mọi người dùng trên thiết bị.",
+            ),
+            "Restore" => (
+                "Reinstall existing packages for the current user. Clear the selection to use the typed name.",
+                "Cài lại gói còn trên thiết bị cho người dùng hiện tại. Bỏ chọn tất cả để dùng tên gói đã nhập.",
+            ),
+            "Sort" => (
+                "Reverse the order of package names.",
+                "Đảo thứ tự tên gói giữa A–Z và Z–A.",
+            ),
+            "Copy" => (
+                "Copy package details to the clipboard.",
+                "Sao chép thông tin gói vào bộ nhớ tạm.",
+            ),
+            "Close" => ("Return to the app list.", "Quay lại danh sách ứng dụng."),
+            "Cancel" => (
+                "Cancel the pending action.",
+                "Hủy thao tác đang chờ xác nhận.",
+            ),
+            "Confirm" => (
+                "Run the displayed action on the selected device.",
+                "Thực hiện thao tác trên thiết bị đã chọn.",
+            ),
+            _ => return button,
+        };
+        button
+            .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
+                if e.pressed_button.is_some()
+                    || s.hover
+                        .as_ref()
+                        .is_some_and(|h| h.key == key && h.position == e.position)
+                {
+                    return;
+                }
+                if s.hover.as_ref().is_some_and(|h| h.visible) {
+                    cx.notify();
+                }
+                s.hover = Some(ButtonHover {
+                    key,
+                    position: e.position,
+                    since: Instant::now(),
+                    visible: false,
+                });
+            }))
+            .on_hover(cx.listener(move |s, over: &bool, _, cx| {
+                if !*over && s.hover.as_ref().is_some_and(|h| h.key == key) {
+                    s.hover = None;
+                    cx.notify();
+                }
+            }))
+            .when_some(
+                self.hover.as_ref().filter(|h| h.visible && h.key == key),
+                |b, h| {
+                    let c = Colors::get(cx);
+                    b.child(deferred(
+                        anchored()
+                            .position(h.position + point(px(0.), px(20.)))
+                            .child(
+                                div()
+                                    .max_w(px(320.))
+                                    .whitespace_normal()
+                                    .rounded_md()
+                                    .shadow_md()
+                                    .bg(c.panel)
+                                    .border_1()
+                                    .border_color(c.line)
+                                    .text_color(c.text)
+                                    .text_size(px(13.))
+                                    .line_height(px(18.))
+                                    .px_3()
+                                    .py_2()
+                                    .child(self.tr(en, vi)),
+                            ),
+                    ))
+                },
+            )
     }
     fn button(&self, k: &'static str, cx: &Context<Self>) -> Stateful<Div> {
         let c = Colors::get(cx);
@@ -213,15 +627,15 @@ impl Desktop {
             k
         };
         let active = match label {
-            "Replace" => self.replace,
             "Auto scroll" => self.follow.active(),
             "Regex" => self.regex,
             "All" => self.filter.is_empty(),
             "System apps" => self.filter == "System",
             "English" => self.settings.english,
             "Tiếng Việt" => !self.settings.english,
-            "Install APK" | "Pair" | "Start log" | "+ Shell" | "Screenshot" | "Upload"
-            | "Confirm" => true,
+            "Install" | "Pair" | "Start log" | "+ Shell" | "Screenshot" | "Upload" | "Confirm" => {
+                true
+            }
             _ => k == self.settings.theme || k == self.filter,
         };
         c.pill(active)
@@ -239,11 +653,8 @@ impl Desktop {
                 ),
                 |d| d.text_color(c.red),
             )
-            .child(if self.settings.english {
-                label
-            } else {
-                vi_action(label)
-            })
+            .child(self.tr(label, vi_action(label)))
+            .map(|b| self.app_tooltip(k, b, cx))
             .on_click(cx.listener(move |s, _, w, cx| s.action(k, w, cx)))
     }
     fn buttons(&self, keys: &[&'static str], cx: &Context<Self>) -> Div {
@@ -268,7 +679,7 @@ impl Desktop {
             .child(self.title(i))
             .on_click(cx.listener(move |s, _, w, cx| s.nav(i, w, cx)))
     }
-    fn sidebar(&self, cx: &Context<Self>) -> Div {
+    fn sidebar(&self, cx: &Context<Self>) -> Stateful<Div> {
         let c = Colors::get(cx);
         let mut side = div()
             .flex()
@@ -299,7 +710,7 @@ impl Desktop {
                             .child("ADB Desktop"),
                     ),
             );
-        for i in 0..10 {
+        for i in [0, 1, 2, INSTALL_LOG, 3, 4, 5, 6, 7, 8, 9] {
             if i == 8 {
                 side = side.child(grow())
             }
@@ -319,7 +730,14 @@ impl Desktop {
             }
             side = side.child(self.link(i, cx))
         }
-        side
+        div()
+            .id("sidebar-scroll")
+            .w(px(197.))
+            .flex_shrink_0()
+            .h_full()
+            .bg(c.panel)
+            .overflow_y_scroll()
+            .child(side.min_h_full())
     }
     fn dashboard(&self, cx: &Context<Self>) -> Div {
         let c = Colors::get(cx);
@@ -507,17 +925,9 @@ impl Desktop {
         let mut d = div().flex().flex_col().gap_3().flex_1().min_h_0();
         if apps {
             d = d
-                .child(bar().child(self.field(2, 210.)).child(self.buttons(
-                    &[
-                        "All",
-                        "System apps",
-                        "User",
-                        "Disabled",
-                        "Install APK",
-                        "Replace",
-                    ],
-                    cx,
-                )))
+                .child(bar().child(self.field(2, 210.)).child(
+                    self.buttons(&["All", "System apps", "User", "Disabled", "Install"], cx),
+                ))
                 .child(self.buttons(
                     &[
                         "Details",
@@ -535,7 +945,10 @@ impl Desktop {
                     bar()
                         .child(self.field(3, 210.))
                         .child(self.button("Restore", cx))
-                        .child(c.caption(self.tr("Drop APK files here", "Thả tệp APK vào đây"))),
+                        .child(c.caption(self.tr(
+                            "Drop APK, XAPK, AAB or APKS here",
+                            "Thả APK, XAPK, AAB hoặc APKS vào đây",
+                        ))),
                 );
         } else {
             d = d
@@ -1164,10 +1577,468 @@ impl Desktop {
             ),
         )
     }
+    fn install_overlay(&self, popup: &InstallPopup, w: &Window, cx: &Context<Self>) -> Div {
+        let c = Colors::get(cx);
+        let max_height = (w.viewport_size().height - px(48.)).max(px(160.));
+        let mut card = c
+            .card()
+            .w(px(600.))
+            .max_w_full()
+            .max_h(max_height)
+            .shadow_lg()
+            .p_5()
+            .gap_4();
+        let mut footer = row().flex_shrink_0().justify_end();
+        let dismiss = |label: &'static str, active: bool| {
+            c.pill(active)
+                .id("dismiss-install")
+                .child(label)
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.hover = None;
+                    s.install_popup = None;
+                    cx.notify();
+                }))
+        };
+        let heading = |label: &'static str, serial: &str| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .text_size(px(19.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(label),
+                )
+                .child(
+                    row().text_color(c.muted).child(icon(I::Bot)).child(
+                        grow()
+                            .truncate()
+                            .text_size(px(13.))
+                            .child(if serial.is_empty() {
+                                self.tr("No device selected", "Chưa chọn thiết bị")
+                                    .to_owned()
+                            } else {
+                                serial.to_owned()
+                            }),
+                    ),
+                )
+        };
+        match popup {
+            InstallPopup::Options(jobs) => {
+                let files = div()
+                    .id("install-files")
+                    .min_h_0()
+                    .max_h(px(168.))
+                    .overflow_y_scroll()
+                    .children(jobs.iter().filter_map(|job| {
+                        let Job::Install(path, ..) = job else {
+                            return None;
+                        };
+                        let file = path.file_name().unwrap_or_default().to_string_lossy();
+                        Some(
+                            row()
+                                .py_1()
+                                .child(icon(I::File))
+                                .child(grow().truncate().child(status_line(&file))),
+                        )
+                    }));
+                let body = div()
+                    .id("install-settings")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(div().bg(c.bg).rounded_md().px_3().py_2().child(files))
+                            .when_some(self.bundle_options(jobs, cx), |d, opts| d.child(opts))
+                            .child(c.caption(self.tr(
+                                "Installed apps will be updated if compatible.",
+                                "Ứng dụng đã cài sẽ được cập nhật nếu phiên bản mới tương thích.",
+                            ))),
+                    );
+                card = card
+                    .child(heading(
+                        self.tr("Installation options", "Tùy chọn cài đặt"),
+                        &self.serial,
+                    ))
+                    .child(body);
+                footer = footer
+                    .child(dismiss(self.tr("Cancel", "Hủy"), false))
+                    .child(
+                        self.app_tooltip(
+                            "Confirm",
+                            c.pill(true)
+                                .id("confirm-install")
+                                .child(self.tr("Confirm", "Xác nhận"))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.confirm_install();
+                                    cx.notify();
+                                })),
+                            cx,
+                        ),
+                    );
+            }
+            InstallPopup::Progress(batch) => {
+                let total = batch.items.len();
+                let complete = batch.completed();
+                let finished = complete == total;
+                let successful = batch
+                    .items
+                    .iter()
+                    .filter(|item| item.state == InstallState::Success)
+                    .count();
+                let failed = batch
+                    .items
+                    .iter()
+                    .find(|item| item.state == InstallState::Failed);
+                let title = if !finished {
+                    self.tr("Installing apps", "Đang cài đặt")
+                } else if successful == total {
+                    self.tr("Installation successful", "Cài đặt thành công")
+                } else if failed.is_some() && successful == 0 {
+                    self.tr("Installation failed", "Cài đặt thất bại")
+                } else if successful == 0 {
+                    self.tr("Installation cancelled", "Đã hủy cài đặt")
+                } else {
+                    self.tr("Installation results", "Kết quả cài đặt")
+                };
+                let summary = if finished {
+                    format!(
+                        "{successful}/{total} {}",
+                        self.tr("installed", "đã cài thành công")
+                    )
+                } else {
+                    format!("{complete}/{total} {}", self.tr("completed", "đã xử lý"))
+                };
+                card = card
+                    .child(heading(title, &batch.serial))
+                    .child(
+                        row()
+                            .flex_shrink_0()
+                            .when(!finished, |r| {
+                                r.child(gpui_component::spinner::Spinner::new())
+                            })
+                            .child(
+                                grow()
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(c.line)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(complete as f32 / total.max(1) as f32))
+                                            .bg(if finished && failed.is_some() {
+                                                c.red
+                                            } else {
+                                                c.accent
+                                            }),
+                                    ),
+                            )
+                            .child(c.caption(summary)),
+                    )
+                    .child(
+                        div()
+                            .id("install-results")
+                            .max_h(px(380.))
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .children(batch.items.iter().map(|item| {
+                                let task = item.id.and_then(|id| self.tasks.get(&id));
+                                let (label, color) = match item.state {
+                                    InstallState::Running
+                                        if task.is_some_and(|t| t.progress.is_empty()) =>
+                                    {
+                                        (self.tr("Queued", "Đang chờ"), c.muted)
+                                    }
+                                    InstallState::Running => {
+                                        (self.tr("Installing", "Đang cài"), c.accent)
+                                    }
+                                    InstallState::Success => {
+                                        (self.tr("Installed", "Đã cài"), c.accent)
+                                    }
+                                    InstallState::Failed => (self.tr("Failed", "Thất bại"), c.red),
+                                    InstallState::Cancelled => {
+                                        (self.tr("Cancelled", "Đã hủy"), c.muted)
+                                    }
+                                };
+                                let info =
+                                    task.map(|t| t.progress.as_str()).unwrap_or(&item.result);
+                                div()
+                                    .bg(c.bg)
+                                    .rounded_md()
+                                    .p_3()
+                                    .mb_2()
+                                    .child(
+                                        row()
+                                            .child(
+                                                grow()
+                                                    .truncate()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(status_line(&item.file)),
+                                            )
+                                            .child(
+                                                c.caption(label).text_color(color).flex_shrink_0(),
+                                            ),
+                                    )
+                                    .when(!info.is_empty(), |d| {
+                                        d.child(
+                                            c.caption(info.to_owned())
+                                                .mt_1()
+                                                .whitespace_normal()
+                                                .overflow_hidden(),
+                                        )
+                                    })
+                            })),
+                    );
+                if finished
+                    && let Some(id) = failed
+                        .and_then(|i| i.id)
+                        .or_else(|| batch.items.iter().find_map(|i| i.id))
+                {
+                    footer = footer.child(
+                        c.pill(false)
+                            .id("view-install-log")
+                            .child(self.tr("View log", "Xem nhật ký"))
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.install_popup = None;
+                                s.nav(INSTALL_LOG, w, cx);
+                                s.selected_install = Some(id);
+                            })),
+                    );
+                }
+                footer = footer.child(if finished {
+                    dismiss(self.tr("Close", "Đóng"), true)
+                } else {
+                    dismiss(self.tr("Run in background", "Chạy nền"), false)
+                });
+            }
+        }
+        Self::modal(card.child(footer))
+    }
+
+    fn error_overlay(&self, message: &str, w: &Window, cx: &Context<Self>) -> Div {
+        let c = Colors::get(cx);
+        Self::modal(
+            c.card()
+                .w(px(460.))
+                .max_w_full()
+                .max_h((w.viewport_size().height - px(48.)).max(px(160.)))
+                .p_5()
+                .gap_4()
+                .shadow_lg()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(c.red)
+                        .text_size(px(19.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(self.tr("Error", "Lỗi")),
+                )
+                .child(
+                    div()
+                        .id("error-message")
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(message.to_owned()),
+                )
+                .child(
+                    row().flex_shrink_0().justify_end().child(
+                        c.pill(true)
+                            .id("dismiss-error")
+                            .child(self.tr("Close", "Đóng"))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.error_popup = None;
+                                cx.notify();
+                            })),
+                    ),
+                ),
+        )
+    }
+
+    fn modal(card: Div) -> Div {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .bg(rgba(0x05091199))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .child(card)
+    }
+
+    fn install_log_view(&self, w: &Window, cx: &Context<Self>) -> Div {
+        let c = Colors::get(cx);
+        let entries = &self.installs.entries;
+        let current = entries
+            .iter()
+            .find(|e| Some(e.id) == self.selected_install)
+            .or_else(|| entries.front());
+        let mut panel = div().flex().flex_col().gap_3().flex_1().min_h_0().min_w_0();
+        if let Some(error) = &self.install_log_error {
+            panel = panel.child(
+                c.caption(format!(
+                    "{} · {error}",
+                    self.tr("Install log storage error", "Lỗi lưu nhật ký cài đặt")
+                ))
+                .text_color(c.red),
+            );
+        }
+        let Some(current) = current else {
+            return panel.child(c.card().child(c.caption(self.tr(
+                "No installations yet. Install a package from Applications to see its log here.",
+                "Chưa có nhật ký. Khi cài ứng dụng từ mục Ứng dụng, bạn sẽ thấy kết quả ở đây.",
+            ))));
+        };
+        panel = panel.child(
+            bar()
+                .child(c.caption(format!(
+                    "{} · {}",
+                    entries.len(),
+                    self.tr("Most recent first", "Mới nhất trước")
+                )))
+                .child(grow())
+                .when(
+                    entries.iter().any(|e| e.state != InstallState::Running),
+                    |bar| {
+                        bar.child(
+                            c.pill(false)
+                                .id("clear-install-log")
+                                .child(self.tr("Clear completed", "Xóa log đã kết thúc"))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.installs.clear_completed();
+                                    s.selected_install = None;
+                                    s.save_installs();
+                                    cx.notify();
+                                })),
+                        )
+                    },
+                ),
+        );
+        let wide = w.viewport_size().width >= px(875.);
+        let list = div()
+            .id("install-history")
+            .flex_shrink_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .when(wide, |d| d.w(px(290.)).h_full())
+            .when(!wide, |d| d.w_full().h(px(155.)))
+            .children(entries.iter().map(|item| {
+                let id = item.id;
+                let active = current.id == id;
+                let (state, color) = match item.state {
+                    InstallState::Running => (self.tr("Running", "Đang chạy"), c.text),
+                    InstallState::Success => (self.tr("Installed", "Đã cài"), c.accent),
+                    InstallState::Failed => (self.tr("Failed", "Lỗi"), c.red),
+                    InstallState::Cancelled => (self.tr("Cancelled", "Đã hủy"), c.muted),
+                };
+                div()
+                    .id(("install", id as usize))
+                    .cursor_pointer()
+                    .rounded_md()
+                    .p_3()
+                    .mb_2()
+                    .bg(if active { c.tint } else { c.panel })
+                    .border_1()
+                    .border_color(if active { c.accent } else { c.line })
+                    .hover(move |d| d.border_color(c.accent))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(status_line(&item.file)),
+                    )
+                    .child(
+                        row()
+                            .mt_1()
+                            .child(grow().truncate().child(c.caption(item.time.clone())))
+                            .child(c.caption(state).text_color(color).flex_shrink_0()),
+                    )
+                    .child(c.caption(item.serial.clone()).truncate())
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.selected_install = Some(id);
+                        cx.notify();
+                    }))
+            }));
+        let id = current.id;
+        let detail = c
+            .card()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                row()
+                    .child(grow().truncate().child(status_line(&current.file)))
+                    .child(c.caption(current.elapsed.clone()).flex_shrink_0())
+                    .child(
+                        c.pill(false)
+                            .id("copy-install-log")
+                            .flex_shrink_0()
+                            .child(self.tr("Copy log", "Sao chép log"))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if let Some(item) = s.installs.entries.iter().find(|e| e.id == id) {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(item.text()));
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                c.caption(format!("{}   ·   {}", current.time, current.serial))
+                    .truncate(),
+            )
+            .child(
+                div()
+                    .id(("install-output", id as usize))
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_scroll()
+                    .rounded_md()
+                    .bg(c.bg)
+                    .p_3()
+                    .font_family(if cfg!(windows) {
+                        "Consolas"
+                    } else if cfg!(target_os = "macos") {
+                        "Menlo"
+                    } else {
+                        "monospace"
+                    })
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .whitespace_normal()
+                    .child(if current.output.is_empty() {
+                        self.tr("Queued…", "Đang chờ…").to_owned()
+                    } else {
+                        current.output.clone()
+                    }),
+            );
+        panel.child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .gap_3()
+                .when(!wide, |d| d.flex_col())
+                .child(list)
+                .child(detail),
+        )
+    }
+
     fn content(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let c = Colors::get(cx);
         match self.page {
             0 => self.dashboard(cx),
+            INSTALL_LOG => self.install_log_view(w, cx),
             1 => self.device_list(cx),
             2 | 3 => self.table(cx),
             4 => self.log_view(w, cx),
@@ -1246,6 +2117,7 @@ impl Desktop {
                         .child(self.settings.platform_tools.display().to_string()),
                 )
                 .child(c.caption(self.version.clone()))
+                .child(self.bundle_settings(cx))
                 .child(c.caption(self.tr("Appearance", "Giao diện")))
                 .child(self.buttons(&["Dark", "Light", "Auto", "English", "Tiếng Việt"], cx))
                 .child(c.caption(format!(
@@ -1290,6 +2162,7 @@ impl Render for Desktop {
                     .child(
                         c.pill(self.online())
                             .id("device-picker")
+                            .map(|b| self.app_tooltip("device-picker", b, cx))
                             .child(format!("{device}   ▾"))
                             .on_click(cx.listener(|s, _, w, cx| {
                                 if s.confirm.is_none() {
@@ -1328,7 +2201,7 @@ impl Render for Desktop {
             let q = self.value(8, cx).to_lowercase();
             main = main.child(
                 c.card().child(self.field(8, 310.)).children(
-                    (0..10)
+                    (0..PAGES.len())
                         .filter(|&i| {
                             PAGES[i].to_lowercase().contains(&q)
                                 || VI[i].to_lowercase().contains(&q)
@@ -1346,7 +2219,7 @@ impl Render for Desktop {
             )
         } else {
             let content = self.content(w, cx);
-            if (2..=5).contains(&self.page) {
+            if (2..=5).contains(&self.page) || self.page == INSTALL_LOG {
                 main = main.child(content)
             } else {
                 main = main.child(
@@ -1368,14 +2241,30 @@ impl Render for Desktop {
             .text_color(c.text)
             .text_size(px(14.))
             .track_focus(&self.focus)
-            .on_drop(cx.listener(|s, p: &ExternalPaths, _, cx| {
-                if s.confirm.is_none() {
-                    s.upload(p.paths().to_vec());
+            .on_any_mouse_down(cx.listener(|s, _, _, cx| {
+                if s.hover.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(|s, p: &ExternalPaths, w, cx| {
+                if s.confirm.is_none() && s.install_popup.is_none() && s.error_popup.is_none() {
+                    s.upload(p.paths().to_vec(), w, cx);
                     cx.notify()
                 }
             }))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                s.hover = None;
                 let k = &e.keystroke;
+                if s.error_popup.is_some() || s.install_popup.is_some() {
+                    if k.key == "escape" {
+                        if s.error_popup.take().is_none() {
+                            s.install_popup = None;
+                        }
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if k.key == "escape" && (s.palette || s.confirm.is_some() || !s.detail.is_empty()) {
                     s.palette = false;
                     s.confirm = None;
@@ -1413,26 +2302,62 @@ impl Render for Desktop {
             )
             .child(
                 row()
+                    .id("status-bar")
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .h(px(35.))
                     .flex_shrink_0()
                     .bg(c.panel)
                     .px_4()
                     .border_t_1()
                     .border_color(c.line)
-                    .child(c.caption("ADB"))
+                    .when(!modal, |bar| {
+                        bar.cursor_pointer()
+                            .hover(move |d| d.bg(c.tint))
+                            .on_click(cx.listener(|s, _, w, cx| s.nav(INSTALL_LOG, w, cx)))
+                    })
+                    .child(c.caption("ADB").flex_shrink_0())
                     .child(
                         grow()
+                            .h(px(18.))
+                            .line_height(px(18.))
                             .truncate()
                             .text_size(px(12.))
-                            .child(self.status.clone()),
+                            .child(status_line(&self.status)),
                     )
-                    .child(c.caption(format!(
-                        "{} {}    ·    ⌘ / Ctrl K",
-                        self.devices.len(),
-                        self.tr("device(s)", "thiết bị")
-                    ))),
+                    .when(!modal, |bar| {
+                        bar.child(
+                            row()
+                                .flex_shrink_0()
+                                .text_color(c.accent)
+                                .text_size(px(12.))
+                                .child(icon(I::BookOpen))
+                                .child(self.title(INSTALL_LOG)),
+                        )
+                    })
+                    .when(w.viewport_size().width > px(620.), |bar| {
+                        bar.child(
+                            c.caption(format!(
+                                "{} {}    ·    ⌘ / Ctrl K",
+                                self.devices.len(),
+                                self.tr("device(s)", "thiết bị")
+                            ))
+                            .flex_shrink_0(),
+                        )
+                    }),
             )
+            .when_some(self.install_popup.as_ref(), |d, popup| {
+                d.child(self.install_overlay(popup, w, cx))
+            })
+            .when_some(self.error_popup.as_deref(), |d, message| {
+                d.child(self.error_overlay(message, w, cx))
+            })
     }
+}
+
+fn status_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn metric(line: &str, en: bool) -> String {
@@ -1485,8 +2410,12 @@ fn vi_action(k: &'static str) -> &'static str {
         "Disconnect" => "Ngắt kết nối",
         "Start server" => "Bật máy chủ",
         "Kill server" => "Dừng máy chủ",
-        "Install APK" => "Cài APK",
-        "Replace" => "Cài đè",
+        "Install" => "Cài đặt",
+        "Local testing" => "Thử nghiệm cục bộ",
+        "Allow downgrade" => "Cho hạ phiên bản",
+        "Allow test-only" => "Cho cài bản test-only",
+        "Grant runtime permissions" => "Tự cấp quyền lúc chạy",
+        "Install all modules" => "Cài mọi mô-đun",
         "Details" => "Chi tiết",
         "Extract APK" => "Trích APK",
         "Stop app" => "Buộc dừng",
@@ -1549,7 +2478,83 @@ fn vi_action(k: &'static str) -> &'static str {
 }
 #[cfg(test)]
 mod tests {
-    use super::metric;
+    use super::{BUNDLE_OPTIONS, BundleTools, InstallOptions, Job, metric};
+
+    fn pending(name: &str) -> Job {
+        Job::Install(
+            name.into(),
+            InstallOptions::default(),
+            BundleTools::default().into(),
+            None,
+        )
+    }
+
+    #[test]
+    fn confirmation_options_follow_file_type() {
+        for (file, count) in [
+            ("game.aAb", 5),
+            ("game.APKS", 4),
+            ("game.apk", 0),
+            ("game.xapk", 0),
+        ] {
+            let jobs = [pending(file)];
+            let visible: Vec<_> = BUNDLE_OPTIONS
+                .iter()
+                .filter(|o| o.checked(&jobs).is_some())
+                .collect();
+            assert_eq!(visible.len(), count);
+            assert!(visible.iter().all(|o| o.checked(&jobs) == Some(false)));
+            assert_eq!(
+                visible.iter().any(|o| o.label == "Local testing"),
+                file == "game.aAb"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_confirmation_updates_only_matching_jobs() {
+        let mut jobs = [
+            "sample.apk",
+            "one.apks",
+            "two.aab",
+            "three.xapk",
+            "four.aab",
+        ]
+        .map(pending);
+        for option in BUNDLE_OPTIONS {
+            option.set(&mut jobs, true);
+            assert_eq!(option.checked(&jobs), Some(true));
+        }
+        for (i, job) in jobs.iter().enumerate() {
+            let Job::Install(_, options, ..) = job else {
+                unreachable!()
+            };
+            assert_eq!(options.local_testing, matches!(i, 2 | 4));
+            for flag in [
+                options.allow_downgrade,
+                options.allow_test_only,
+                options.grant_runtime_permissions,
+                options.all_modules,
+            ] {
+                assert_eq!(flag, matches!(i, 1 | 2 | 4));
+            }
+        }
+        for option in BUNDLE_OPTIONS {
+            option.set(&mut jobs, false);
+            assert_eq!(option.checked(&jobs), Some(false));
+        }
+    }
+
+    #[test]
+    fn single_line_status_preserves_unicode_and_collapses_line_breaks() {
+        let details = "lỗi".repeat(500);
+        let text = format!("  adb\r\n  install\t{details}\nSuccess\r ");
+        assert_eq!(
+            super::status_line(&text),
+            format!("adb install {details} Success")
+        );
+    }
+
     #[test]
     fn android_units() {
         assert_eq!(metric("temperature: 250", false), "Nhiệt độ    25.0 °C");

@@ -1,5 +1,11 @@
+mod install_log;
+pub use install_log::{InstallEntry, InstallLog, InstallState};
+mod signing;
+pub use signing::{SigningKey, cleanup_signing_files};
+mod install;
 use anyhow::{Context, Result, bail, ensure};
 use directories::{BaseDirs, ProjectDirs};
+pub use install::{BundleTools, INSTALL_EXTENSIONS, InstallOptions, is_install_file};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -17,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 #[serde(default)]
 pub struct Settings {
     pub platform_tools: PathBuf,
+    pub bundle: BundleTools,
     pub output: PathBuf,
     pub theme: String,
     pub english: bool,
@@ -28,6 +35,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             platform_tools: PathBuf::new(),
+            bundle: BundleTools::default(),
             output: PathBuf::new(),
             theme: String::new(),
             english: true,
@@ -49,6 +57,7 @@ impl Settings {
             .ok()
             .and_then(|d| serde_json::from_slice(&d).ok())
             .unwrap_or_default();
+        s.bundle.migrate_java_path();
         if s.output.as_os_str().is_empty() {
             s.output = BaseDirs::new().unwrap().home_dir().join("Downloads")
         }
@@ -142,6 +151,9 @@ impl Adb {
         c
     }
     pub async fn run(&self, args: &[&str]) -> Result<String> {
+        self.run_with_stderr(args).await.map(|(out, _)| out)
+    }
+    async fn run_with_stderr(&self, args: &[&str]) -> Result<(String, String)> {
         let o = tokio::time::timeout(Duration::from_secs(90), self.command().args(args).output())
             .await??;
         let out = String::from_utf8_lossy(&o.stdout).trim().to_owned();
@@ -149,7 +161,7 @@ impl Adb {
         if !o.status.success() || out.starts_with("Failure") || out.starts_with("failed to") {
             bail!("{err} {out}")
         }
-        Ok(out)
+        Ok((out, err.trim().to_owned()))
     }
     pub async fn shell(&self, s: &str) -> Result<String> {
         ensure!(!self.serial.is_empty(), "Select a device");

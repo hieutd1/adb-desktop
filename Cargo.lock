@@ -26,11 +26,15 @@ name = "adb_core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async_zip",
+ "chrono",
  "directories",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
+ "zeroize",
 ]
 
 [[package]]
@@ -504,6 +508,8 @@ dependencies = [
  "futures-lite 2.7.0",
  "pin-project",
  "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -6289,6 +6295,7 @@ checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
 dependencies = [
  "bytes",
  "futures-core",
+ "futures-io",
  "futures-sink",
  "futures-util",
  "libc",

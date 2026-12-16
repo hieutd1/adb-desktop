@@ -17,7 +17,7 @@ pub fn stamp() -> u128 {
         .unwrap()
         .as_millis()
 }
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum Job {
     Scan,
     Info,
@@ -26,7 +26,12 @@ pub enum Job {
     Run(Vec<String>),
     Pair(String, String),
     Package(String, String),
-    Install(PathBuf, bool),
+    Install(
+        PathBuf,
+        InstallOptions,
+        Arc<BundleTools>,
+        Option<Arc<SigningKey>>,
+    ),
     Transfer(bool, PathBuf, PathBuf),
     Capture,
     Record(String, String, String),
@@ -106,8 +111,20 @@ ip -o -4 addr show wlan0 2>/dev/null || true"#).await?)),
  Job::Run(args)=>a.run(&args.iter().map(String::as_str).collect::<Vec<_>>()).await?,
  Job::Pair(addr,code)=>a.pair(addr,code).await?,
  Job::Package(action,name)=>a.package(action,name,output).await?,
- Job::Install(p,replace)=>{
- let mut args=vec!["install"];if *replace{args.push("-r")}args.push(p.to_str().context("Invalid path")?);a.run(&args).await?},
+ Job::Install(p, options, tools, key) => {
+     // Preserve install diagnostics even when Logcat fills the shared UI channel.
+     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+     let install = a.install(p, *options, tools, key.as_deref(), move |line| {
+         let _ = tx.send(line);
+     });
+     let forward = async {
+         while let Some(line) = rx.recv().await {
+             if self.tx.send(Event::Progress(id, line)).await.is_err() { break; }
+         }
+     };
+     let (result, ()) = tokio::join!(install, forward);
+     result?
+ },
  Job::Transfer(push,from,to)=>{
  a.transfer(if *push{"push"}else{"pull"},from,to,progress).await?;to.display().to_string()
  }

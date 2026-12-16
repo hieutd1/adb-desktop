@@ -2,6 +2,13 @@ use super::*;
 use rfd::FileDialog;
 use std::path::Path;
 impl Desktop {
+    pub(super) fn show_error(&mut self, message: impl Into<String>, w: &mut Window) {
+        self.focus.focus(w);
+        self.hover = None;
+        self.status = message.into();
+        self.error_popup = Some(self.status.clone());
+    }
+
     fn ask(&mut self, text: String, jobs: Vec<Job>) {
         self.confirm = Some((format!("{} · {text}", self.serial), jobs))
     }
@@ -19,18 +26,54 @@ impl Desktop {
     fn remote(&self, name: &str) -> String {
         format!("{}/{}", self.path.trim_end_matches('/'), name)
     }
-    pub fn upload(&mut self, paths: Vec<PathBuf>) {
+    pub fn upload(&mut self, paths: Vec<PathBuf>, w: &mut Window, cx: &App) {
         if self.page == 2 {
+            let tools = std::sync::Arc::new(self.settings.bundle.clone());
+            let is_aab = |p: &Path| {
+                p.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("aab"))
+            };
+            let has_aab = paths.iter().any(|p| is_aab(p));
+            let key = if !tools.keystore.as_os_str().is_empty() && has_aab {
+                use signing::Missing;
+                match self.signing.key(cx) {
+                    Ok(key) => Some(key),
+                    Err(missing) => {
+                        let message = match missing {
+                            Missing::Store => self.tr(
+                                "In Settings, enter Store Password, select a key alias, then enter Key Password to sign the AAB.",
+                                "Trong Cài đặt, nhập mật khẩu kho khóa, chọn alias rồi nhập mật khẩu khóa để ký AAB.",
+                            ),
+                            Missing::Alias => self.tr(
+                                "Select a key alias and enter Key Password in Settings to sign the AAB.",
+                                "Chọn alias và nhập mật khẩu khóa trong Cài đặt để ký AAB.",
+                            ),
+                            Missing::Key => self.tr(
+                                "Enter Key Password in Settings to sign the AAB.",
+                                "Nhập mật khẩu khóa trong Cài đặt để ký AAB.",
+                            ),
+                        };
+                        self.show_error(message, w);
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             let jobs = paths
                 .into_iter()
-                .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("apk")))
-                .map(|p| Job::Install(p, self.replace))
+                .filter(|p| is_install_file(p))
+                .map(|p| {
+                    let signing = if is_aab(&p) { key.clone() } else { None };
+                    Job::Install(p, InstallOptions::default(), tools.clone(), signing)
+                })
                 .collect::<Vec<_>>();
-            if !jobs.is_empty() {
-                self.ask(
-                    format!("Install {} APK · replace = {}", jobs.len(), self.replace),
-                    jobs,
-                )
+            if jobs.is_empty() {
+                self.status = "Choose APK, XAPK, AAB or APKS files".into();
+            } else {
+                self.focus.focus(w);
+                self.hover = None;
+                self.install_popup = Some(InstallPopup::Options(jobs));
             }
             return;
         }
@@ -84,7 +127,7 @@ impl Desktop {
             }
         }
     }
-    fn save(&mut self) {
+    pub(super) fn save(&mut self) {
         if let Err(e) = self.settings.save() {
             self.status = e.to_string()
         }
@@ -162,15 +205,35 @@ impl Desktop {
                     self.start(k, Job::Run(vec![k.to_lowercase(), addr]))
                 }
             }
-            "Install APK" => {
-                if let Some(p) = FileDialog::new()
-                    .add_filter("Android", &["apk"])
-                    .pick_files()
-                {
-                    self.upload(p)
-                }
+            "Install" => {
+                // Opening a modal picker inside the click handler can re-enter GPUI on macOS.
+                let serial = self.serial.clone();
+                cx.spawn_in(w, async move |weak, cx| {
+                    let Some(files) = rfd::AsyncFileDialog::new()
+                        .add_filter("Android", INSTALL_EXTENSIONS)
+                        .pick_files()
+                        .await
+                    else {
+                        return;
+                    };
+                    let _ = weak.update_in(cx, |desktop, w, cx| {
+                        if desktop.page == 2
+                            && desktop.serial == serial
+                            && desktop.confirm.is_none()
+                            && desktop.install_popup.is_none()
+                            && desktop.error_popup.is_none()
+                        {
+                            desktop.upload(
+                                files.into_iter().map(|f| f.path().to_owned()).collect(),
+                                w,
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
             }
-            "Replace" => self.replace = !self.replace,
             "All" | "System apps" | "User" | "Disabled" | "V" | "D" | "I" | "W" | "E" | "F" => {
                 self.filter = match k {
                     "All" => "",
@@ -238,12 +301,12 @@ impl Desktop {
             }
             "Upload" => {
                 if let Some(p) = FileDialog::new().pick_files() {
-                    self.upload(p)
+                    self.upload(p, w, cx)
                 }
             }
             "Folder" => {
                 if let Some(p) = FileDialog::new().pick_folder() {
-                    self.upload(vec![p])
+                    self.upload(vec![p], w, cx)
                 }
             }
             "Skip" | "Overwrite" | "Rename copy" => self.conflict = (self.conflict + 1) % 3,
